@@ -30,6 +30,12 @@ assert.equal(context.bytes(0,true), '0 B');
 assert.equal(context.bytes(-1048576,true), '−1 MiB');
 assert.equal(context.bytes(2048,true), '+2 KiB');
 const specialPath='C:\\项目\\<unsafe>&\\缓存';
+const similar=['C:\\A\\任务\\work\\frames','D:\\B\\任务\\work\\frames','C:\\A\\其他\\work\\cache'];
+const labels=context.pathLabels(similar.map(path=>({path})));
+assert.equal(labels.get(similar[0]),similar[0]);
+assert.equal(labels.get(similar[1]),similar[1]);
+assert.equal(labels.get(similar[2]),'…\\其他\\work\\cache');
+assert.equal(context.shortPath('/data/a/路径\\保留/实际/文件名'), '…/路径\\保留/实际/文件名');
 const sampleDiff={changes:{growth:[{path:specialPath,kind:'new',before_bytes:0,size_bytes:512,
   before_files:0,files:1,change_bytes:512,per_day_bytes:32}],growth_count:88}};
 const changeRows=context.directoryRows(sampleDiff,'growth','项目 缓存');

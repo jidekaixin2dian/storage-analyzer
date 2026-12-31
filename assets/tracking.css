@@ -58,7 +58,8 @@ button.item-head{width:100%;border:0;background:none;text-align:left;color:inher
 .time-point[aria-pressed=true] .time-track>span{background:var(--blue)}
 .time-point.incomplete .time-track>span{background-image:repeating-linear-gradient(135deg,transparent 0 4px,#fff9 4px 6px)}
 .time-point:hover{background:#f0f5f8}
-.time-point small{font-size:11px;display:block;margin-top:5px;min-height:16px}
+.time-point small{font-size:11px;display:block;margin-top:5px;height:16px;white-space:nowrap}
+.time-point:last-child small{text-align:right;direction:rtl}
 .point-note{color:var(--sub);font-size:12px;padding-top:6px}
 .find{display:flex;align-items:center;gap:6px;padding:6px 10px;color:var(--faint);border:1px solid var(--line2);border-radius:7px}
 .find input{border:0;font-size:13px;color:var(--ink);width:170px;background:transparent;outline:0}
@@ -159,8 +160,7 @@ button.item-head{width:100%;border:0;background:none;text-align:left;color:inher
   .path-line code{max-width:100%}
   .path-line .copy{padding:8px 14px}
   .time-chart{gap:3px}
-  .time-point small{font-size:10px;white-space:nowrap}
-  .time-point:last-child small{text-align:right;direction:rtl}
+  .time-point small{font-size:10px}
   .arrow{margin:0 5px}
 }
 @media print{

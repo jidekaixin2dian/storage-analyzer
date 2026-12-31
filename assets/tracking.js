@@ -19,9 +19,26 @@ function localTime(stamp, short=false){
 }
 
 function shortPath(path, levels=3){
-  const parts=String(path||'').split(/[\\/]/).filter(Boolean);
-  const separator=String(path||'').includes('\\')?'\\':'/';
-  return parts.length>levels?'…'+separator+parts.slice(-levels).join(separator):String(path||'');
+  const raw=String(path||'');
+  const separator=!raw.startsWith('/')&&raw.includes('\\')?'\\':'/';
+  const parts=raw.split(separator).filter(Boolean);
+  return parts.length>levels?'…'+separator+parts.slice(-levels).join(separator):raw;
+}
+
+// Keep short names in the normal case. Disambiguate matching tails before
+// filtering or pagination so the label remains stable as a user explores.
+function pathLabels(rows,levels=3){
+  const labels=new Map(), counts=new Map();
+  for(const row of rows){
+    if(labels.has(row.path)) continue;
+    const label=shortPath(row.path,levels);
+    labels.set(row.path,label);
+    counts.set(label,(counts.get(label)||0)+1);
+  }
+  for(const [path,label] of labels){
+    if(counts.get(label)>1) labels.set(path,path);
+  }
+  return labels;
 }
 
 function revealPath(path){
@@ -44,7 +61,7 @@ function diskReadings(data){
       ${known?`<span class="capacity-track" title="已用 ${bytes(disk.used_bytes)}，总容量 ${bytes(disk.total_bytes)}"><span style="width:${pct}%"></span></span>
         <span>已用 ${Math.round(pct)}% · 可用 <b>${bytes(disk.free_bytes)}</b> / ${bytes(disk.total_bytes)}</span>`:
         `<span>容量未知　${esc(disk.capacity_error||'')}</span>`}
-      ${data.changes.baseline?`<span>可用空间较基准 <b>${bytes(delta,true)}</b></span>`:''}</div>`;
+      ${data.changes.baseline&&known?`<span>可用空间较基准 <b>${bytes(delta,true)}</b></span>`:''}</div>`;
   }).join('');
 }
 
@@ -165,10 +182,11 @@ function directoryRows(data,view,query='',limit=5){
     return legend+`<p class="list-empty">${query.trim()?'未找到匹配项，请修改关键词。':empty}</p>`;
   }
   const value=r=>view==='top'?r.size_bytes:r.change_bytes;
+  const labels=pathLabels(rows);
   const max=Math.max(1,...rows.map(r=>Math.abs(value(r)||0)));
   const body=filtered.slice(0,limit).map(r=>{
     const n=value(r);
-    const main=shortPath(r.path);
+    const main=labels.get(r.path);
     const badge=r.kind==='new'?'新出现':r.kind==='gone'?'原路径消失':r.direct?'本层文件':'';
     const detail=view==='top'?esc(r.note):view==='uncertain'?esc(r.reason):
       view==='branches'?`主要增长来自 ${esc(shortPath(r.driver,5))}，增加 ${bytes(r.driver_bytes)}。`:
@@ -202,6 +220,7 @@ function artifactDetails(item){
 }
 
 function aiRows(space,view,query='',limit=5){
+  const labels=pathLabels(space.items,4);
   const filtered=space.items.filter(r=>view==='all'||r.decision===view).filter(matches(query));
   if(!filtered.length) return '<p class="list-empty">没有匹配的工作区项目。</p>';
   return filtered.slice(0,limit).map(r=>{
@@ -209,7 +228,7 @@ function aiRows(space,view,query='',limit=5){
     const since=r.change_bytes==null?'无可比值':r.change_bytes===0?'持平':bytes(r.change_bytes,true);
     return `<details class="ai-row"><summary>
       <span class="role-tag role-${esc(r.decision)}">${label}</span>
-      <span class="ai-title"><b>${esc(r.tool)} · ${esc(r.name)}</b><small>${esc(shortPath(r.path,4))}</small></span>
+      <span class="ai-title"><b>${esc(r.tool)} · ${esc(r.name)}</b><small>${esc(labels.get(r.path))}</small></span>
       <span class="ai-measure"><strong class="amount">${bytes(r.size_bytes)}</strong><small>${since}</small></span>
       </summary><div class="row-explain">
         <p>${esc(r.evidence)}${r.shared_files?'共享目录项 '+bytes(r.shared_bytes)+' 未计入本行。':''}</p>
@@ -239,8 +258,9 @@ function renderWorkspaces(space){
 
 function renderEstimate(e){
   if(!e?.items?.length) return '<p class="list-hint">还没有指定要估算的路径。核实具体目标后，可让助手重新估算。文件大小本身不能证明可释放多少。</p>';
+  const labels=pathLabels(e.items);
   return `<p class="list-hint">按目标文件的已分配空间估算。共享数据、保留快照和其他写入都会影响实际结果。</p>
-    ${e.items.map(item=>`<details class="estimate-row"><summary><span>${esc(shortPath(item.path))}</span>
+    ${e.items.map(item=>`<details class="estimate-row"><summary><span>${esc(labels.get(item.path))}</span>
       <strong>${bytes(item.estimated_bytes)}</strong></summary>
       <div class="row-explain">${item.reason?esc(item.reason):'共 '+esc(item.files)+' 个文件，逻辑大小 '+bytes(item.size_bytes)+'。仅模拟彻底移除的情形。'}
       ${revealPath(item.path)}</div></details>`).join('')}
@@ -251,6 +271,7 @@ function renderAudit(audit){
   const status={completed:'已完成',cancelled:'已取消',failed:'失败',not_attempted:'未执行',already_missing:'原已不存在',partial:'部分完成'};
   const state={absent:'本次原路径不存在',present:'本次仍有同名目标',outside:'不在扫描范围内',unknown:'本次无法核实'};
   const receipts=audit.receipts||[];
+  const labels=pathLabels(receipts.flatMap(r=>r.results));
   const notes=(audit.warnings||[]).map(s=>`<p class="tracking-warning">${esc(s)}</p>`).join('');
   if(!receipts.length) return notes+`<p class="list-hint">${audit.checkpoint?'本次已标为清理后基准。':''}没有可核对的操作回执，无法确认实际释放量。两次扫描间可用空间的变化还包括其他读写。</p>`;
   return notes+receipts.map(r=>`<div class="receipt">
@@ -260,7 +281,7 @@ function renderAudit(audit){
       const returned=t.status==='completed'&&t.current==='present';
       const note=returned?'复扫时同名目标又出现了，可能已重建':state[t.current]||'本次无法核实';
       const prior=Number.isFinite(t.estimated_bytes)?'当时预计 '+bytes(t.estimated_bytes)+' · ':'';
-      return `<details class="receipt-target"><summary>${esc(shortPath(t.path))}<small>${prior}${status[t.status]||'未知'} · ${note}</small></summary>${revealPath(t.path)}</details>`;
+      return `<details class="receipt-target"><summary>${esc(labels.get(t.path))}<small>${prior}${status[t.status]||'未知'} · ${note}</small></summary>${revealPath(t.path)}</details>`;
     }).join('')}</div>`).join('')+
     '<p class="list-hint">仅记录本批操作期间的卷可用空间变化。不能全归因于清理，移入'+TW+'后也可能仍占空间。</p>';
 }
@@ -268,7 +289,7 @@ function renderAudit(audit){
 function priorityPanel(data){
   const summary=data.summary||{}, c=data.changes;
   let headline=summary.overview;
-  if(c.growth?.length) headline=shortPath(c.growth[0].path)+' 增长最多，增加 '+bytes(c.growth[0].change_bytes)+'。';
+  if(c.growth?.length) headline=pathLabels(c.growth).get(c.growth[0].path)+' 增长最多，增加 '+bytes(c.growth[0].change_bytes)+'。';
   return `<section class="panel advice" id="priorities"><h2>${data.session_action?'操作前建议':'先看什么'}</h2>
     <p>${esc(headline)}</p>${sumList(summary.priority)}</section>`;
 }
