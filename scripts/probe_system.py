@@ -242,10 +242,8 @@ WSL_PACKAGE_HINTS = ("canonicalgroup", "ubuntu", "debian", "kali", "suse",
 def wsl_virtual_disks(coverage=None):
     """Locate WSL / container VHDX files (read-only metadata only).
 
-    A VHDX grows but never shrinks when files are deleted inside the distro, so
-    its size is an upper bound on what the guest actually stores. Compacting
-    needs an export/unregister/import cycle; `--set-sparse` only affects blocks
-    freed afterwards. Discovery/stat failures are warnings, not an empty disk.
+    Host file length cannot establish guest usage or reclaimable blocks.
+    Discovery/stat failures are warnings, not an empty disk.
     """
     warnings = coverage.setdefault("warnings", []) if coverage is not None else []
 
@@ -735,14 +733,12 @@ def collect(include_driver_usage=True):
         "wsl_vhdx", "WSL / 容器虚拟磁盘（ext4.vhdx）",
         "AppData\\Local\\wsl / Packages\\*\\LocalState / Docker\\wsl", m,
         "virtual-disk", "medium",
-        "WSL 发行版与容器把整个 Linux 文件系统装在一个会增长、不会自己缩小的虚拟磁盘里。"
-        "在发行版内删文件，Windows 这边的 vhdx 体积不会跟着变小。",
+        "虚拟磁盘可能包含整个开发环境和项目。这里记录 Windows 看到的文件长度，"
+        "无法据此判断内部实际用量或能释放多少空间。",
         ("无法确认 WSL/容器虚拟磁盘的体积。" if wsl_warnings and not m["present"] else
          "未检测到 WSL/容器虚拟磁盘。" if not m["present"] else
-         "vhdx 体积是上限而不是「已用」；要真正回收，先 wsl --export 备份，"
-         "再 wsl --unregister 删盘、wsl --import 重新导入，最后 "
-         "wsl --manage <发行版> --set-sparse true（该参数只对之后删除的块生效，"
-         "对已有数据使用需 --allow-unsafe 且有损坏风险，必须先有可校验的导出备份）。") +
+         "先核对所属发行版或容器，再到对应环境查看使用情况。"
+         "保留虚拟磁盘原件。迁移或调整存储前需单独确认并验证备份可恢复。") +
         ('\n\n探测有遗漏：'+ '；'.join(w['path']+': '+w['error'] for w in wsl_warnings)
          if wsl_warnings else ''),
         command="wsl --list --verbose", extra={"disks": disks}))

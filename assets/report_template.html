@@ -130,14 +130,15 @@
     .ranking table,.ranking tbody{display:block}.ranking thead{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.ranking tr{display:grid;grid-template-columns:1fr auto;position:relative;padding:14px 16px 14px 36px;gap:0 12px;border-bottom:1px solid var(--line)}.ranking tr:last-child{border:0}.ranking td{display:block;padding:0;border:0}.ranking .rank-number{position:absolute;left:14px;top:16px}.rank-title{gap:4px 8px}.ranking td.size{grid-column:2;grid-row:1;font-size:14px;line-height:1.8}.ranking .rank-identity{grid-column:1;min-width:0}.rank-note{font-size:12px}.rank-detail .row-path{position:relative;max-width:100%}.ranking .table-scroll{overflow:hidden}
     .stats{grid-template-columns:1fr;gap:12px}.stat{display:flex;align-items:center;justify-content:space-between}.stat .k{margin:0}.stat .v{font-size:22px}.stats:has(.stat:nth-child(4)){grid-template-columns:1fr}.sec-actions{margin-left:0;flex-basis:100%}.sec-actions .del-btn{height:38px}.decision-grid{grid-template-columns:1fr;gap:12px}.green .row-sub{padding:0 16px 16px}.item-head{padding:14px 16px}.item-head>.dot{margin-top:8px}.green .del-actions.item-action-bar{padding:12px 16px}.del-btn{min-height:40px;height:auto}.item-commands{padding:0 16px 16px}.row-top{flex-wrap:wrap}.item-size{font-size:13px}.item-name{font-size:14px}.confirm-footer .del-btn{min-height:44px}
   }
+/*__TRACKING_CSS__*/
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="viewer-bar"><div class="product-name">storage-analyzer</div><span id="service-status">只读报告</span></div>
+  <div class="viewer-bar"><div class="product-name"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="5.5" rx="8.5" ry="3.5"/><path d="M3.5 5.5v13c0 4.6 17 4.6 17 0v-13M3.5 12c0 4.6 17 4.6 17 0"/></svg>storage-analyzer</div><nav id="jump-nav" aria-label="本页导航"></nav><span id="service-status">只读报告</span></div>
   <header>
     <div><h1>存储分析报告</h1><div class="meta" id="meta"></div></div>
-    <a class="jump-link" href="#action-items">查看处理建议</a>
+    <a id="suggest-link" class="jump-link" href="#action-items">查看处理建议</a>
   </header>
   <div id="app"></div>
   <footer>storage-analyzer · 只读扫描 · 文件操作需明确确认 · 移回收站后仍占用空间</footer>
@@ -290,10 +291,12 @@ function parseGB(str){
 
 // —— 系统占用：只读探测结果，单独成段，不并入三灯、不提供删除按钮 ——
 function renderSystemSpace(ss){
+  if(ss && ss.error && !(ss.items||[]).length)
+    return `<section class="sec"><h2>系统占用</h2><p class="empty-state">专项探测未完成。${esc(ss.error)}</p></section>`;
   if(!ss || !ss.items || !ss.items.length) return '';
   const ea = ss.elevated_analysis || null;
   const dism = (ea && ea.dism && ea.dism.parsed) ? ea.dism.parsed : null;
-  const elevCmd = 'py -3 scripts/probe_system.py --elevate --json "%TEMP%/sys_probe_admin.json"';
+  const elevCmd = 'py -3 scripts/probe_system.py --elevate --json "$env:TEMP\\sys_probe_admin.json"';
   let elevated = '';
   if(ss.elevated && dism && dism.available){
     const rec = dism.recommended===true ? '建议清理' : (dism.recommended===false ? '暂不建议清理' : '未知');
@@ -314,7 +317,7 @@ function renderSystemSpace(ss){
     elevated = `<div class="elev">当前是普通权限探测：这里只有目录尺寸，<b>不是可回收量</b>。
       <div class="cmd-label">可选：仅需进一步诊断 WinSxS 时运行以下命令。普通分析可跳过；结果提供实际大小与清理建议，不承诺释放空间：</div>
       <div class="cmd">${esc(elevCmd)}${copyBtn(elevCmd)}</div>
-      <div class="note">结果写出后，用 <code>py -3 scripts/probe_system.py --merge &lt;analysis.json&gt; --with "%TEMP%/sys_probe_admin.json"</code> 合并进分析 JSON，再重新打开报告。</div>
+      <div class="note">结果写出后，在 PowerShell 中用 <code>py -3 scripts/probe_system.py --merge &lt;analysis.json&gt; --with "$env:TEMP\\sys_probe_admin.json"</code> 合并进分析 JSON 副本，再重新打开报告。</div>
     </div>`;
   }
   const note = `<div class="sys-note">系统级空间：只读探测，<b>本页不提供删除按钮</b>。清理需要管理员权限，且多数操作不可逆；请按条目说明自行在管理员终端执行命令，执行前确认风险。</div>`;
@@ -325,6 +328,9 @@ function renderSystemSpace(ss){
     if(it.files) meta.push(it.files + ' 个文件');
     if(it.denied) meta.push(it.denied + ' 个路径无权读取');
     let body = `<div class="field"><div class="label">处置说明</div>${esc(it.note||'')}</div>`;
+    const detail=it.by_drive||it.disks||[];
+    if(detail.length) body+=`<div class="field"><div class="label">逐项读数</div>${detail.map(row=>
+      `<div class="row-path">${esc(row.path)}　${esc(row.size_h||formatBytes(row.size_bytes))}</div>`).join('')}</div>`;
     if(it.reclaim && it.reclaim.actual){
       body += `<div class="field"><div class="label">DISM 分析</div>实际 ${esc(it.reclaim.actual)} · 与 Windows 共享 ${esc(it.reclaim.shared||'未知')} · 可回收程序包 ${esc(it.reclaim.reclaimable_packages==null?'未知':it.reclaim.reclaimable_packages)}</div>`;
     }
@@ -366,6 +372,7 @@ function renderGreen(items){
       <div class="item-head"><span class="dot green"></span><div class="row-info">
         <div class="row-top"><span class="item-name">${esc(it.name)}${procs}</span>${it.size_estimate?`<span class="item-size">${esc(cleanSize(it.size_estimate))}</span>`:''}</div>
         <div class="row-path">${esc(it.path)}</div>
+        ${it.action_note?`<div class="note">${esc(it.action_note)}</div>`:''}
       </div></div>
       <div class="row-sub decision-grid">${renderEvidence(it)}<div class="field"><div class="label">下一步</div>${esc(it.next_step||'核对具体内容并关闭相关应用；用途不确定时先在应用的存储或缓存管理中查看。')}</div></div>
       ${(it.commands||[]).length?`<div class="item-commands">${it.commands.map(c=>`<div class="cmd-label">${esc(c.label)}</div><div class="cmd">${esc(c.cmd)}${copyBtn(c.cmd)}</div>`).join('')}</div>`:''}
@@ -382,7 +389,7 @@ function renderGreen(items){
 // 橙灯/红灯需逐项判断，不给批量。仅 server.py 模式且至少一项有 trash_paths 时渲染。
 function greenBatchActions(items){
   if(!DELETE) return '';
-  if(!items.some(it => it.trash_paths && it.trash_paths.length)) return '';
+  if(items.reduce((n,it)=>n+(it.trash_paths?.length||0),0)<2) return '';
   return `<span class="sec-actions">
     <button class="del-btn trash" onclick="doBatch(this,'trash')">全部移${TW}</button>
     <button class="del-btn danger" onclick="doBatch(this,'rm')">全部删除</button>
@@ -412,7 +419,18 @@ function invalidActionPaths(wrap){
 }
 
 // Preserve the per-path result so partially completed cards can safely resume.
-function actionResult(wrap, res, mode){
+function observedSpace(res){
+  const receipt = res.receipt;
+  const readings = (receipt?.volumes || []).map(v => {
+    const n=v.free_delta_bytes;
+    const value=bytes(n,true);
+    return v.name+' 可用空间变化 '+value;
+  });
+  return [readings.length?'本批操作期间，'+readings.join('，')+'。其他读写也会影响结果。':'',
+    res.receipt_file?'回执已保存为 '+res.receipt_file:'', res.receipt_error||''].filter(Boolean).join('\n');
+}
+
+function actionResult(wrap, res, mode, batch=false){
   const status = wrap.querySelector('.del-status');
   const paths = decodePaths(wrap.dataset.paths);
   if(!paths.length) return;
@@ -430,12 +448,13 @@ function actionResult(wrap, res, mode){
     wrap.querySelectorAll('.del-btn.trash,.del-btn.danger').forEach(b=>b.remove());
   }
   wrap.dataset.paths = b64(remaining);
-  const verb = mode==='rm' ? '已删除（未测量磁盘净释放量）' : '已移到'+TW+'（清空后才可能释放空间）';
+  const verb = mode==='rm' ? (res.receipt?'已删除':'已删除（未测量磁盘净释放量）') : '已移到'+TW+'（清空后才可能释放空间）';
   status.textContent = complete ? `${verb}${missing?'；其中 '+missing+' 个路径原已不存在':''}`
     : `${count?'部分完成：'+count+'/'+paths.length+' 个路径。':''}${res.status==='cancelled'?'已取消：':''}${res.error||'未完成'}。请检查失败目标，目录内部可能已部分处理。`;
   if(missing===paths.length && paths.length) status.textContent='目标原已不存在，本次未删除文件，也未测量释放空间。';
   if(notAttempted) status.textContent='尚未执行：本批已在此前的路径处停止。';
   if(failure) status.textContent += ' 目标：'+failure.path;
+  if(!batch && observedSpace(res)) status.textContent += '\n'+observedSpace(res);
   status.className='del-status '+(complete?'ok':'err');
 }
 
@@ -451,8 +470,10 @@ async function doBatch(btn, mode){
   if(!allPaths.length){ status.textContent='没有待处理路径'; return; }
   if(!await requestConfirmation(allPaths, mode)){ status.textContent='已取消，未发送操作。'; status.className='del-status sec-status'; return; }
   const res = await postAction(secActions, allPaths, mode);
-  if(res.results || (res.done||[]).length) wraps.forEach(w=>actionResult(w, res, mode));
+  updateLiveAction(res);
+  if(res.results || (res.done||[]).length) wraps.forEach(w=>actionResult(w, res, mode, true));
   status.textContent = res.ok ? '本批路径已处理；报告体量仍是扫描时快照。' : '本批未全部完成。'+(res.error||'请查看各项结果。');
+  if(observedSpace(res)) status.textContent += '\n'+observedSpace(res);
   status.className='del-status sec-status '+(res.ok?'ok':'err');
   if(res.ok) secActions.querySelectorAll('.del-btn').forEach(b=>b.remove());
 }
@@ -460,7 +481,7 @@ async function doBatch(btn, mode){
 function actionConfirmation(paths, mode){
   return {
     title: mode==='rm' ? '确认直接删除？' : '确认移到'+TW+'？',
-    impact: (mode==='rm' ? '直接删除不可恢复。' : '移到'+TW+'后仍占用空间；清空后才可能释放。')+
+    impact: (mode==='rm' ? '直接删除不可恢复。' : '移到'+TW+'后仍占用空间，清空后才可能释放。若系统提示将永久删除，请取消。')+
       '目录操作包含其全部子目录和文件。报告大小是扫描时快照，不保证等于释放量。',
     paths: paths.slice()
   };
@@ -512,7 +533,13 @@ async function doDelete(btn, mode){
   catch { invalidActionPaths(wrap); return; }
   if(!paths.length) return;
   if(!await requestConfirmation(paths, mode)){ const status=wrap.querySelector('.del-status'); status.textContent='已取消，未发送操作。'; status.className='del-status'; return; }
-  actionResult(wrap, await postAction(wrap, paths, mode), mode);
+  const result=await postAction(wrap, paths, mode);
+  updateLiveAction(result);
+  actionResult(wrap, result, mode);
+  const section=wrap.closest('.sec');
+  if(section?.querySelectorAll && section.querySelectorAll('.green .del-btn.trash').length<2){
+    section.querySelectorAll('.sec-actions .del-btn').forEach(b=>b.remove());
+  }
 }
 
 async function doOpen(btn){
@@ -532,9 +559,9 @@ const b64 = o => btoa(unescape(encodeURIComponent(JSON.stringify(o))));
 
 function renderYellow(items){
   if(!items||!items.length) return '';
-  const note = `<div class="sec-note">「在${FM}里打开」只查看、不删任何东西；「移到${TW}」仅针对核实过的安全子路径，可逆。是否该删的完整判断依据：点开条目查看。</div>`;
+  const note = `<div class="sec-note">「在${FM}里打开」只查看。「移到${TW}」仅处理确认框内的路径。请展开条目核对依据，若系统提示永久删除，请取消。</div>`;
   const cards = items.map(it=>card('yellow', it.name, it.size, it.path,
-    esc(it.content_profile),
+    esc(it.content_profile)+(it.action_note?`<div class="note">${esc(it.action_note)}</div>`:''),
     `${renderEvidence(it)}<div class="field"><div class="label">为什么需要人工判断</div>${esc(it.why_manual)}</div>
      <div class="field"><div class="label">处置路径</div>${esc(it.disposal)}</div>
      <div class="risk">风险：${esc(it.risk)}</div>`,
@@ -577,13 +604,13 @@ function redActions(it){
 }
 function card(tier,name,size,path,brief,inner,actions){
   return `<div class="item ${tier}">
-    <div class="item-head" onclick="this.parentNode.classList.toggle('open')">
+    <button type="button" aria-expanded="false" class="item-head" onclick="this.setAttribute('aria-expanded',this.parentNode.classList.toggle('open'))">
       <span class="dot ${tier}"></span>
       <span class="item-name">${esc(name)}</span>
       <span class="item-badge"></span>
       ${size?`<span class="item-size">${esc(cleanSize(size))}</span>`:''}
       <span class="chev" aria-hidden="true">›</span>
-    </div>
+    </button>
     <div class="row-sub">
       <div class="row-path">${esc(path)}</div>
       ${brief?`<div class="row-brief">${brief}</div>`:''}
@@ -629,28 +656,30 @@ function formatBytes(value){
 function renderCoverage(coverage=DATA.coverage, system=DATA.system){
   const c=coverage;
   if(!c) return `<div class="denied"><b>扫描范围与完整性未提供</b>：这份分析未附带 coverage，不能据此确认已完整扫描。旧版 macOS 扫描由 du 报告分配空间，Windows 为逻辑文件长度；两者均不等于可释放空间。</div>`;
-  const scope={all_local_fixed_volumes:'本地固定盘',windows_hotspots:'Windows 热点目录',synthetic_fixture:'隔离合成目录（演示）'}[DATA.scan_scope] || DATA.scan_scope || '未注明';
-  const failed=c.denied_count||0, skipped=c.skipped_reparse_count||0;
+  const scope={all_local_fixed_volumes:'本地固定盘',windows_hotspots:'Windows 热点目录',macos_hotspots:'macOS 热点目录',selected_roots:'指定目录',synthetic_fixture:'隔离合成目录（演示）'}[DATA.scan_scope] || DATA.scan_scope || '未注明';
+  const failed=(Number(c.denied_count)||0)+(c.omitted_roots||[]).length, skipped=Number(c.skipped_reparse_count)||0;
   const targets=Object.entries(c.groups||{});
-  const filtered=targets.reduce((n,[k,v])=>n+(v.below_threshold||0)+(v.omitted_by_limit||0),0);
+  const filtered=targets.reduce((n,[k,v])=>n+(Number(v.below_threshold)||0)+(Number(v.omitted_by_limit)||0),0);
   return `<div class="coverage ${failed?'warn':''}">
     <div class="coverage-heading"><b>${failed?'扫描有遗漏':'扫描覆盖说明'}</b><span>${esc(scope)}</span></div>
-    <div class="coverage-metrics"><span><strong>${failed}</strong> 处读取失败</span><span><strong>${skipped}</strong> 个链接已跳过</span><span><strong>${filtered}</strong> 个子项未展开</span></div>
+    <div class="coverage-metrics"><span><strong>${failed}</strong> 处读取失败</span><span><strong>${skipped}</strong> 个链接已跳过</span><span><strong>${filtered}</strong> 个原始分组条目未展开</span></div>
     <p>${failed?'已知体量只是下限，请先查看遗漏依据。':'在所列范围内未记录读取失败；不代表覆盖整台电脑。'}</p>
     <details><summary>查看扫描目标与遗漏依据</summary><div class="coverage-body">
-      <p>大小口径：${esc(c.size_basis||'未注明')}。按名称出现的硬链接未去重，压缩、稀疏文件与物理占用可能不同。不同热点分组可能父子重叠，不能相加。列表有阈值和条数限制。</p>
-      ${targets.map(([k,v])=>`<div class="row-path">${esc(v.path)}<br>阈值 ${esc(v.min_kb)} KB · 最多 ${esc(v.limit)} 项 · 低于阈值 ${esc(v.below_threshold)} 项 / 超出上限 ${esc(v.omitted_by_limit)} 项</div>`).join('')}
+      <p>${DATA.measurements?'目录索引不受下方原始分组的展示阈值影响。概览按文件身份去重，目录变化只比较非共享文件。下方原始读数按名称统计，分组之间可能重叠。':'大小口径为 '+esc(c.size_basis||'未注明')+'。按名称出现的硬链接未去重，不同热点分组不能相加。'} 压缩、稀疏文件会使逻辑大小与物理占用不同。</p>
+      ${(c.excluded||[]).map(p=>`<div class="row-path">排除本地历史目录　${esc(p)}</div>`).join('')}
+      ${(c.omitted_roots||[]).map(v=>`<div class="row-path">未扫描　${esc(v.path)} · ${esc(v.error)}</div>`).join('')}
+      ${targets.map(([k,v])=>`<div class="row-path">${esc(v.path)}<br>阈值 ${DATA.measurements?bytes(v.min_kb*1024):esc(v.min_kb)+' KB'} · 最多 ${esc(v.limit)} 项 · 低于阈值 ${esc(v.below_threshold)} 项 / 超出上限 ${esc(v.omitted_by_limit)} 项</div>`).join('')}
       ${(c.volumes||[]).map(v=>{
-        const scanned=v.bytes==null?'未知':formatBytes(v.bytes);
-        const disk=((system && system.disks)||[]).find(d=>diskKey(d.name)===diskKey(v.root));
+        const scanned=v.bytes==null?'未知':DATA.measurements?bytes(v.bytes):formatBytes(v.bytes);
+        const disk=((system && system.disks)||[]).find(d=>diskKey(d.name)===diskKey(v.disk_name||v.root));
         const capacityBytes=disk && !disk.capacity_error ? (disk.total_bytes ?? parseGB(disk.total)*1024**3) : 0;
-        const capacity=capacityBytes>0 ? disk.total : '未知';
+        const capacity=capacityBytes>0 ? (DATA.measurements?bytes(capacityBytes):disk.total) : '未知';
         const mismatch=capacityBytes>0 && Number(v.bytes)>capacityBytes;
         return `<div class="row-path">${esc(v.root)}<br>已读 ${esc(scanned)} 逻辑字节 · 容量快照 ${esc(capacity)} · 已读 ${esc(v.files)} 文件 / ${esc(v.directories)} 目录`
           +(mismatch?'<br><b>已读逻辑字节超过容量快照：请检查硬链接、扫描重复、容量数据或文件变化；逻辑大小不等于物理占用。</b>':'')
           +(disk && disk.capacity_error?'<br>容量读取失败：'+esc(disk.capacity_error):'')+'</div>';
       }).join('')}
-      ${(c.denied||[]).map(v=>`<div class="row-path">${esc(v.path)}<br>${esc({permission_denied:'权限不足',not_found:'路径不存在或扫描期间消失',io_error:'读取失败'}[v.reason]||v.reason||'读取失败')} · ${esc(v.error)}</div>`).join('')}
+      ${(c.denied||[]).map(v=>`<div class="row-path">${esc(v.path)}<br>${esc({permission_denied:'权限不足',not_found:'路径不存在或扫描期间消失',io_error:'读取失败',other_volume:'跨卷挂载'}[v.reason]||v.reason||'读取失败')} · ${esc(v.error)}</div>`).join('')}
       ${c.denied_sample_truncated?'<p>失败路径仅列出前 500 条，以上不是完整清单。</p>':''}
       ${(c.skipped_reparse||[]).map(p=>`<div class="row-path">跳过链接：${esc(p)}</div>`).join('')}
       ${skipped>(c.skipped_reparse||[]).length?'<p>跳过链接的路径仅列出样本，以总数为准。</p>':''}
@@ -663,12 +692,15 @@ function renderDenied(){
   return `<div class="denied"><b>以下目录权限不足未能读取，可能遗漏体量：</b><br>${DATA.denied.map(esc).join('<br>')}</div>`;
 }
 
+/*__TRACKING_JS__*/
+
 // mount
 const app=document.getElementById('app');
-app.innerHTML = '<div class="scan-context '+(mainCapacityKnown(DATA.system)?'':'without-capacity')+'">'
+const tracked = DATA.changes && DATA.measurements && DATA.timeline;
+app.innerHTML = (tracked ? renderTracking(DATA) : '<div class="scan-context '+(mainCapacityKnown(DATA.system)?'':'without-capacity')+'">'
   + renderSystem(DATA.system, DATA.summary) + '</div>'
   + '<div class="diagnosis-grid">' + renderTop5(DATA.top5)
-  + '<div class="decision-aside">' + renderCoverage() + renderPriority(DATA.summary) + '</div></div>'
+  + '<div class="decision-aside">' + renderCoverage() + renderPriority(DATA.summary) + '</div></div>')
   + '<div id="action-items">' + renderGreen(DATA.green) + renderYellow(DATA.yellow) + renderRed(DATA.red) + '</div>'
   + renderSystemSpace(DATA.system_space) + renderDenied() + renderLongTerm(DATA.summary);
 
@@ -680,11 +712,11 @@ document.addEventListener('click', async e=>{
     const text=decodeB64(b.dataset.cmd);
     if(typeof text!=='string') throw new TypeError('无效的命令文本');
     await navigator.clipboard.writeText(text);
-    b.textContent='已复制'; b.classList.add('done');
+  b.textContent='已复制'; b.classList.add('done');
   } catch {
     b.textContent='复制失败';
   }
-  setTimeout(()=>{b.textContent='复制';b.classList.remove('done');},1500);
+  setTimeout(()=>{b.textContent=b.dataset.label||'复制';b.classList.remove('done');},1500);
 });
 </script>
 </body>

@@ -1,135 +1,107 @@
 # storage-analyzer
 
-> AI Agent 的磁盘体检 skill —— 只读扫描整机磁盘占用，🟢🟡🔴 三级分诊，生成交互式 HTML 报告，网页一键清理（回收站可逆）。**macOS + Windows** 双平台。
+用自然语言查磁盘占用、追踪目录增长、辨认 AI 工作区里的过程文件，清理后再看空间变化。Windows 优先，兼容 macOS。Python 3.8+，运行只用标准库。
 
-## 这是什么
+**默认只读。** 扫描写入你指定的本地历史目录，生成可离线打开的 HTML。报告不会自动获得删除权限。自然语言由加载 [SKILL.md](SKILL.md) 的 Agent 理解，扫描、对比、分类与报告也可以独立运行。
 
-这份 skill 的**源头**是 [数字生命卡兹克（Khazix）的 storage-analyzer](https://github.com/KKKKhazix/khazix-skills)（MIT License）—— 整体设计、🟢🟡🔴 三级分诊体系、安全模型和交互模型都出自原作者，本仓库原样保留，不改它的世界观。
+## 先看一个例子
 
-我拿过来重做的原因很直接：**上游那份已经很长时间没有更新，而在 Windows 上用它的痛点是实打实的** —— 扫描输出被控制台 GBK 编码炸成坏 JSON、junction 兼容链接让几十 GB 被重复计数、报告服务起不来也拿不到地址、Program Files 里的应用点不动「去卸载」按钮。我自己天天在 Windows 上撞这些，所以针对 Windows 用户和我自己的使用场景，把这份 skill 从扫描、分诊口径、报告页面到回收站删除的整条链路按 Windows 的实际形态重写了一遍，并在真机实测。
+> 明明清过了，怎么又快满了？这次先看哪里？
 
-所以这个仓库的定位：**源 skill 的 Windows 特化优化版，也是目前实际在维护的那一支。**
+在[合成案例](docs/controlled-case.md)里，清理后到本次复扫，范围内从 16 MiB 增到 27 MiB。增加了 13 MiB，另有 2 MiB 减少。增长最多的是短片项目的 `work/frames`，增加 7 MiB。上次处理过的缓存路径又有 3 MiB。先确认短片是否交付、帧图能否重建，保留源工程和会话记录。
 
-| 平台 | 状态 |
+同一案例里，清理前目标长度 8 MiB，操作期间卷可用空间增加 6 MiB，后续可用空间又减少 13 MiB。**卷读数和时间是模拟的**，目录变化来自实际写入的合成文件。样本不会扫描个人目录或调用系统回收站。
+
+```text
+python scripts/demo_history.py work/history-demo
+```
+
+打开 `work/history-demo/sample.html`。点选时间柱查看每次读数，切换“增长 / 减少 / 按上级看”，搜索 `frames`，再看 AI 工作区和清理复核。复跑请使用新目录。
+
+## 用自己的话提问
+
+| 问法 | 助手会查什么 |
 | --- | --- |
-| macOS | 沿用原版实现，扫描 / 报告 / 一键删除均已实测 |
-| Windows | 本仓库特化，整条链路已在 Windows 11 真机实测，含网页回收站删除（`SHFileOperationW`，单文件与目录均复验通过） |
+| C 盘现在谁占得最多？ | 看该盘容量、已扫描文件、占用排行和没读到的地方。 |
+| 最近一周哪些目录增长最快？ | 用目标日期或之前最近的同范围扫描，找出增长分支和具体子目录，注明实际间隔。 |
+| 上次清理之后，空间怎么又不够了？ | 从清理后基准查增长、同名路径是否重现，以及逐卷可用空间和系统项的变化。 |
+| Codex 的文件哪些要留？ | 区分过程、交付、项目、会话、数据库、备份和运行环境。列出用途线索和下一步。 |
+| 如果处理这几个缓存，能腾多少？ | 只估算指定目标。操作后按批次核对结果和同卷可用空间读数。 |
 
-## 它做什么
+首次使用只能回答当前占用。没有历史、没有清理后记录、读不到目录或缺少容量读数时，报告会说明哪些结论暂时无法得出。工具不会安装常驻进程或定时任务。
 
-1. **只读扫描**：`scan.py` 扫描用户目录、AppData、开发缓存、Program Files 等典型占用大户（不改动任何文件）；Windows 额外附带 `system_space` 系统级空间探测（WinSxS、Installer、DriverStore、恢复分区、逐盘分页文件、WSL 虚拟磁盘、更新缓存等），只报尺寸、不删任何东西；
-2. **三级分诊**：由 AI Agent 把扫描结果分成能直接清（纯缓存）/ 要你拿主意（含用户数据）/ 别手动删（走正规卸载），每项给出体量、依据与处置路径；
-3. **交互报告**：`server.py` 生成本地网页报告 —— 三个数字加一条分段尺、占用排行、按需展开的条目清单、删除按钮（每次点击都有确认弹窗，🟢 可移回收站/直接删，🟡 仅回收站，🔴 只提供"打开去卸载"）；文案用日常说法，先说该做什么；
-4. **安全模型**：三套白名单（rm/trash/open 权限从严到宽）+ 会话 token + Host 校验 + realpath 越界拦截，删除接口无法被用于白名单之外的任何路径。
+## 安装与更新
 
-## v1.5.0 更新
+把包含 `SKILL.md`、`scripts/`、`assets/`、`references/` 的整个仓库放进 Agent 的技能目录。例如 Codex 的 `~/.agents/skills/storage-analyzer`、Claude Code 的 `~/.claude/skills/storage-analyzer` 或 DSH 的 `<DSH_HOME>/skills/storage-analyzer`。只用命令行时，直接在仓库根目录运行。
 
-扫描范围补上三处此前看不见的地方：**非系统盘的分页/交换/休眠文件**（实测唯一的分页文件压在 `F:` 上、20.99 GB，旧代码只测 `C:` 报成 256 MB）、**WSL / 容器虚拟磁盘**（vhdx 只增不减，压缩要导出 → 注销 → 重导，`--set-sparse` 对存量块无效）、**全盘模式下的回收站**（此前只输出 `drive_*` 分组，回收站整体漏出视野）。新增 JetBrains IDE 索引缓存分组，`dev_caches` 补 pnpm store。
+- 离线 ZIP 解压到新目录，保留原来的副本和本地修改。确认 `scripts/analyze.py` 存在，运行上面的演示即可验收。ZIP 无 Git 历史。
+- Git 安装可用 `git clone https://github.com/jidekaixin2dian/storage-analyzer.git`。默认检出主分支。需要固定版本时，可从 [Releases](https://github.com/jidekaixin2dian/storage-analyzer/releases) 下载对应版本的源码 ZIP。更新前先停掉报告服务，用 `git status --short` 核对本地改动。跟踪上游的干净分支可用 `git pull --ff-only --tags`，再用 `git describe --tags --always` 确认版本。
+- Windows 使用 `py -3` 或 `python`。macOS 使用 `python3`。Node 只用于报告回归测试。无需安装 Python 包。
 
-报告页重做：单层样式、总宽 940px、条目清单化并默认折叠，概览只留三个数字加一条分段尺，系统段直接显示逐盘明细与虚拟磁盘清单；文案改成日常说法（例如「移到回收站后空间不会立刻回来，清空回收站才真正释放」）。服务端补上父子路径重叠拒绝、取消识别（`fAnyOperationsAborted` / Finder `-128`）、操作后校验目标是否还在，并逐路径返回状态。
+## 命令行速用
 
-复现方法见 [受控案例](docs/controlled-case.md)；历史改动与验证范围见 [v1.4.0 Release](https://github.com/jidekaixin2dian/storage-analyzer/releases/tag/v1.4.0)。回收站结果使用隔离案例模拟，不代表各平台真实桌面验收；移入回收站不等于空间已释放。
+Windows PowerShell 示例。先把 `$root` 换成允许分析的文件夹。首次运行会新建历史，之后保留同一个历史目录和扫描范围。
 
-## v1.6.0 更新
-
-- 报告路径编码改为严格 UTF-8 往返，中文、Windows 反斜杠和 UNC 路径不再在提交操作前被破坏；无效数据直接拒绝，不发送错误目标。
-- 批量、单卡和打开操作只禁用当前操作区的按钮，并在成功、失败或断线后恢复，不再锁死其他卡片。
-- 读取失败与跳过链接按规范化路径计数，样本上限只限制显示明细。同一扫描根保留最完整的读数。JetBrains 根目录拒绝访问、磁盘容量读取失败和 WSL VHDX 探测异常都有对应诊断。
-- 全盘报告展示逐卷已读逻辑字节、容量快照和异常对照；读取容量失败的盘仍保留条目并说明原因。
-- 单实例复用同时比较分析文件的 mtime 与 SHA-256。分析内容变化后，v1.6.0 服务会要求重新打开报告。同一服务进程会拒绝同时处理重叠的删除目标。
-
-这些改动继续沿用现有删除白名单与确认流程，未扩大可删除范围；验证使用临时合成样本，不替代真实桌面回收站验收。
-
-## v1.7.0 更新
-
-- 修掉 Windows 上「在资源管理器里打开」的静默打开：报告服务常由后台/服务/WMI 拉起，`subprocess` 起的 `explorer.exe` 会继承 `SW_HIDE` 启动状态，文件夹窗口可见却不置前。现在改用 `ShellExecuteW` + `SW_SHOWNORMAL`，再用 `EnumWindows` 定位新出现的 `CabinetWClass` 窗口，按 `ShowWindow` → `SetForegroundWindow` → `AttachThreadInput` → `SwitchToThisWindow` 逐级抢前台。
-- `/action` 的 open 响应新增 `open_state`（`foreground` / `background` / `opened`）与 `focused`，页面据此区分「已在资源管理器打开并置于前台」和「已打开但窗口没能置前，请点任务栏」。
-- 新增 3 项回归测试（新窗口置前、`ShellExecuteW` 失败时回退 `explorer`、响应里 `focused`/`open_state` 的正确性）；全量 `unittest discover` 84 项通过，模板运行时测试通过。
-- 真机对照实测（同一台 Win11、同样以 WMI 后台方式拉起）：旧实现窗口 `visible=true` 但 `foreground=false`；新实现 `foreground=true`。
-
-## 安装
-
-把本仓库克隆到你的 agent skills 目录（以 Claude Code / pi 等支持 Agent Skills 的环境为例）：
-
-```bash
-# macOS / Linux
-git clone https://github.com/jidekaixin2dian/storage-analyzer.git ~/.claude/skills/storage-analyzer
-```
 ```powershell
-# Windows（PowerShell）
-git clone https://github.com/jidekaixin2dian/storage-analyzer.git $env:USERPROFILE\.claude\skills\storage-analyzer
+$h = Join-Path $env:LOCALAPPDATA 'storage-analyzer\history'
+$root = 'D:\Projects'
+py -3 scripts\analyze.py --history "$h" --root "$root" --progress
+py -3 scripts\analyze.py --history "$h" --list
+py -3 scripts\analyze.py --history "$h" --inspect latest --compare 7d
 ```
 
-依赖：Python 3.8+（仅标准库，零第三方依赖）。macOS 开箱即用；Windows 需已安装 Python 并在 PATH 中。
-
-DSH 可把同一个 Git 仓库克隆到 `<DSH_HOME>/skills/storage-analyzer`，由技能目录加载 `SKILL.md`。更新前用 Ctrl+C 停止正在运行的报告服务。Git 安装可以在技能目录运行 `git status --short` 检查本地修改，再运行 `git pull --ff-only --tags` 更新，最后用 `git describe --tags --exact-match HEAD` 核对发布版本。GitHub Release 压缩包解压后的目录需要下载并替换为新版，或重新用 Git 安装。
-
-## 使用
-
-对 AI Agent 说「帮我做存储分析 / C 盘满了看看哪里占地方」即可，Agent 会按 `SKILL.md` 的流程执行：
+macOS 示例。在受隐私保护的目录下可能出现读取遗漏。
 
 ```bash
-# 1. 只读扫描
-python scripts/scan.py > storage_scan.json
-
-# Windows 整机：实际遍历所有本地固定盘，输出覆盖诊断与进度
-python scripts/scan.py --all-drives --progress --output storage_scan_full.json
-
-# 2. Agent 读取扫描结果，产出三级分诊的 analysis JSON
-
-# 3. 起交互报告（自动打开浏览器）
-python scripts/server.py storage_analysis.json
+h="$HOME/Library/Application Support/storage-analyzer/history"
+python3 scripts/analyze.py --history "$h" --root "$HOME/Projects" --progress
+python3 scripts/analyze.py --history "$h" --inspect latest
 ```
 
-报告页面顶部有服务健康状态（每 8 秒心跳），服务断开时页面会明确提示，而不是笼统的「Failed to fetch」。
+扫描成功后终端给出 `report`、`analysis` 和 `scan` 路径。直接打开 `report.html` 即可。`--list` 和 `--inspect` 只读历史，不访问原目录。需要查某一层时加 `--focus <历史中的完整目录>`。
 
-整机模式的热点统计复用各固定盘遍历结果，逐盘回收站另外汇总。`coverage` 列出读取失败与跳过的 reparse/junction 数量。报告大小为逻辑文件长度，硬链接和压缩可能与物理占用不同。扫描只读，清理须经用户授权并核实具体目标。`.cache`、Temp 和已安装依赖按实际用途判断。
+| 扫描选项 | 用途 |
+| --- | --- |
+| 不传扫描目录 | Windows 扫用户目录、临时目录、应用安装位置等热点，macOS 扫主目录和应用程序。 |
+| `--root DIR`、`--ai-root DIR` | 只扫给定位置，可重复。后者同时按 AI 项目布局识别。嵌套根不重复遍历。 |
+| `--all-drives --progress` | Windows 所有本地固定盘。全盘可能耗时较长，有权限限制的目录会单列。 |
+| `--no-system-probe`、`--no-capacity` | 分别关闭 Windows 系统专项探测、各卷容量读取。指定目录时本就不做系统专项探测。 |
+| `--compare previous / 7d / cleanup / 扫描ID` | 任选一个基准。默认上一次同范围记录。也适用于 `--inspect`。 |
+| `--estimate PATH` | 一个或多个具体目标的只读估算，每个路径分别传一次。 |
+| `--after-cleanup` 或 `--receipt FILE` | 复扫时记录外部清理后的基准，或复核已授权的服务操作。均不会删除文件。 |
 
-扫描支持 Windows 尾部空格/点与长路径，报告保留可读的原始名称；异常路径不据此自动删除。整机报告允许打开其他本地固定盘的精确白名单路径，但 rm/trash 仍限定 HOME 内，不能借「打开」扩大删除权限。
+只想查一个目录一次，可给 `--history` 传单独的临时目录并保留 `--root`，按需留存结果。旧接口 `python scripts/scan.py --output <新文件>` 和 `scripts/build_report.py <分析JSON> <新HTML>` 仍可用。旧扫描器不支持 `--root`，旧快照无逐目录索引，不能补算过去的增长。完整流程、字段和复核命令见 [历史与复核](references/history.md)。
 
-删除服务会先检查整批路径再执行，禁止删除用户主目录根；实际 I/O 失败返回此前已完成的路径，便于安全接续。本机 heartbeat 不经过环境 HTTP 代理。Windows 与 macOS 共用的权限白名单、token 和 Host 校验继续保留。
+## 读懂四个数
 
-回归检查（纯标准库，测试仅操作临时合成文件）：
+| 数字 | 依据 | 注意 |
+| --- | --- | --- |
+| 当前占用 | 卷的已用与可用，以及范围内已读文件去重后的逻辑长度 | 压缩、稀疏、共享块、未读区域会造成差异。 |
+| 目录净变化 | 两次同范围独立文件的长度差 | 父子排行、AI 分类、系统专项是不同视角。出现遗漏时只列可比部分。 |
+| 预计可释放 | 对指定目标读取文件已分配的数据块 | 仅供判断彻底移除的可能收益。硬链接、缺项或读数失败不猜。 |
+| 操作时可用空间变化 | 各卷在操作前后的可用字节之差 | 可能为零或负数，同期写入也会影响读数。移到回收站后可能仍占空间。 |
+
+## 清理单独授权
+
+普通扫描没有清理按钮。需要处理时，先用 `--estimate` 记录精确目标的元数据，由 Agent 在单独的 `reviewed.json` 中写明已核实的路径、用途与依据。保留原始快照。新版报告只对同时具备扫描依据和独立授权的路径开放清理，操作前会再次核对目标及子项。可选择本地服务记录回执。
+
+```powershell
+py -3 scripts\server.py "$h\reviewed.json" --receipts "$h\receipts"
+```
+
+沿用三级分诊。绿灯允许已核实的直接删除或移到回收站。黄灯最多移到回收站。红灯只定位应用。服务只监听 `127.0.0.1`，每次操作前显示精确路径并确认。删除限主目录内的白名单目标。不同权限分开校验，会话令牌、Host、路径边界、分析文件变化及目标变化均参与检查。用完 Ctrl+C 停止。断线、部分完成或回执写入失败后先核对实际状态。
+
+历史、回执和普通报告含绝对路径，建议只保存在本机私有目录。不会自动上传或自动清除历史。分享问题前先脱敏，别发本地服务地址或令牌。
+
+## 验证与资料
 
 ```text
 python -m unittest discover -s scripts -p "test_*.py" -v
+node scripts/test_report_runtime.js assets/report_template.html
 ```
 
-GitHub Actions 在 Windows、macOS 和 Linux 上运行这些合成数据回归，另在 Windows 检查 Python 3.8 兼容性。报告数据嵌入与 Windows 回收站取消场景也纳入检查；系统回收站返回值采用模拟，不代替各平台的真实桌面验收。
+测试使用隔离的合成文件。CI 配置覆盖 Windows、macOS、Linux 和 Windows Python 3.8。真实桌面回收站行为需要另行验证。详见[受控案例](docs/controlled-case.md)、[Windows 参考](references/windows.md)、[macOS 参考](references/macos.md)和[以往版本](docs/previous-releases.md)。
 
-普通 Windows 热点扫描同样输出 `coverage`，区分权限失败、文件消失和其他 I/O 错误；报告说明逻辑大小、链接跳过、列表阈值与遗漏。分析阶段须保留扫描的 `scan_scope` / `coverage`，为建议补充 `evidence`（依据）及适用的 `next_step`（下一步）；旧数据仍可打开，缺失依据会标明未知。
+## 来源与许可
 
-不支持的平台会输出错误 JSON 并以退出码 2 结束，便于自动化识别失败。磁盘容量读取失败时保留该盘和失败原因，容量标为未知，诊断同时写入 stderr。stdout 继续输出扫描 JSON。
-
-操作结果在原有 `ok` / `done` / `failed` 之外附带 `status` / `results`，逐路径区分完成、原已不存在、取消、失败、未执行和打开请求已提交。部分完成保留未处理入口；目录操作可能已影响部分子项，失败后应先检查目标。移到回收站不等于释放空间，直接删除也不承诺测得净释放量。报告体量保持扫描时快照。
-
-可重复演示见 [受控案例](docs/controlled-case.md)：合成目录 → 实际扫描 → 固定案例解释 → 报告。可选交互服务用隔离样本模拟成功、取消与失败，不使用系统回收站或个人文件。
-
-## Windows 特化改了什么
-
-在真机（Windows 11）上撞出来并修掉的问题，全部落在代码与文档里，不是纸面适配：
-
-- **扫描**：三个脚本的输出全部强制 UTF-8（Windows shell 重定向默认 GBK，会直接把 JSON 炸掉）；跳过 junction/reparse 点（`Local Settings`、`Application Data` 等兼容链接不再被重复计数，实测能差出几十 GB）；补扫 `C:\$Recycle.Bin`，回收站聚合成一项参与分诊
-- **报告服务**：启动时把带 token 的 URL 写入 `<analysis>.server-url.txt`（stdout 被缓冲时 agent 也能拿到地址）；同一份分析 JSON 已有存活实例时自动复用（单实例，不再产生指向死端口的标签页）；线程内未捕获异常落盘 `<analysis>.server-crash.log`
-- **页面**：服务健康心跳与状态灯、服务断开时的红色横幅指引、Windows 红灯 app_paths（Program Files）的「打开去卸载」按钮放行、亮色分诊台视觉
-- **删除**：`SHFileOperationW` 走系统回收站（可逆，清空回收站后才真正释放空间）—— 单文件与整个目录都已在 Windows 11 真机复验通过
-- **页面文案**：按系统切换「废纸篓 / 回收站」「访达 / 资源管理器」，Windows 上不会再冒出「访达可恢复」
-- **安全**：`rm`/`trash` 的根目录校验收紧为只认 `$HOME`，`/Applications` 与 Program Files 只在非破坏性的 `open` 下放行
-- **系统空间**：`scripts/probe_system.py` 只读探测系统级占用（WinSxS 等），报告单独成段且不提供删除按钮。普通扫描不运行 DISM；只有需要进一步诊断 WinSxS 时，才按需通过 `--elevate` 获取组件存储实际大小、可回收包数量与清理建议，再用 `--merge` 合并结果。这些数据不等于精确可释放字节数，普通分析无需补跑。
-
-详见 [SKILL.md](SKILL.md) 的「平台状态」与「来源与维护声明」。
-
-## 维护与反馈
-
-- 上游合集里的 storage-analyzer 长时间没有更新，**Windows 侧的问题请直接在本仓库开 issue** —— 这里是实际在维护的那一支。不承诺固定更新节奏，但撞上问题、收到 issue 就会修，修完发版。
-- 改动以 release 形式发布，版本号见 [Releases](../../releases)。
-- macOS 侧的原版设计与署名归属仍属原作者。
-
-## 致谢
-
-- 原作者：**数字生命卡兹克（Khazix）** —— 原版收录于 [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills)（20k+ stars 的 AI Skills 合集）
-- 本仓库是在其基础上做的 **Windows 特化优化版**，设计意图与分级体系沿用原版
-
-## License
-
-[MIT](LICENSE) —— 版权声明同时覆盖原作者（卡兹克）与本维护版贡献者。
+基于数字生命卡兹克（Khazix）的 [storage-analyzer](https://github.com/KKKKhazix/khazix-skills) 开发的 Windows 特化优化版。沿用原作者的三级分诊、安全模型和交互设计，保留双方 [MIT 版权声明](LICENSE)。维护与反馈见[本仓库](https://github.com/jidekaixin2dian/storage-analyzer)、[Issues](https://github.com/jidekaixin2dian/storage-analyzer/issues) 和 [Releases](https://github.com/jidekaixin2dian/storage-analyzer/releases)。

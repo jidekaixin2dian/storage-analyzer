@@ -251,7 +251,8 @@ def drive_capacity(root):
         return {"name": root, "total": "?", "used": "?", "free": "?",
                 "capacity_error": "%s: %s" % (type(exc).__name__, exc)}
     return {"name": root, "total": human(total // 1024), "used": human(used // 1024),
-            "free": human(free // 1024), "total_bytes": total}
+            "free": human(free // 1024), "total_bytes": total, "used_bytes": used,
+            "free_bytes": free}
 
 
 def list_drives_windows():

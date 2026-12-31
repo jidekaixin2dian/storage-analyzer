@@ -18,7 +18,9 @@ class ActionSafetyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        # Windows runners may expose TEMP via an 8.3 alias. Share the exact
+        # canonical spelling between the simulated HOME and the reviewed paths.
+        self.home = Path(self.temp.name).resolve()
         self.first, self.second = self.home/'first', self.home/'second'
         self.first.write_text('keep until authorized', encoding='utf-8')
         self.second.write_text('second fixture', encoding='utf-8')
@@ -28,7 +30,7 @@ class ActionSafetyTests(unittest.TestCase):
         patches = [patch.object(server, key) for key in
                    ('DATA', 'TPL', 'DATA_SOURCE', 'DATA_MTIME', 'DATA_DIGEST',
                     'RM_ALLOW', 'TRASH_ALLOW', 'OPEN_ALLOW')]
-        patches.extend([patch.object(server, 'HOME', str(self.home.resolve())),
+        patches.extend([patch.object(server, 'HOME', str(self.home)),
                         patch.object(server, 'TOKEN', 'test-only-token')])
         for item in patches:
             item.start()
@@ -65,6 +67,22 @@ class ActionSafetyTests(unittest.TestCase):
         self.assertEqual(result['done'],[str(self.first)])
         self.assertFalse(self.first.exists())
         self.assertTrue(self.second.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows short paths')
+    def test_short_alias_cannot_replace_an_authorized_long_path(self):
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(self.first), buf, len(buf))
+        self.assertTrue(0 < size < len(buf))
+        if os.path.normcase(buf.value) == os.path.normcase(self.first):
+            self.skipTest('no 8.3 aliases on this volume')
+        self.assertTrue(os.path.samefile(self.first, buf.value))
+        self.assertIn(str(self.first), server.RM_ALLOW)
+        for mode, operation in (('rm', 'hard_delete'), ('trash', 'move_to_trash')):
+            with self.subTest(mode=mode), patch.object(server, operation) as execute:
+                code, _ = self.action([buf.value], mode=mode)
+                self.assertEqual(code, 403)
+                execute.assert_not_called()
+                self.assertTrue(self.first.exists())
 
     def test_wrong_token_has_no_side_effect(self):
         code, _ = self.action([str(self.first)],token='wrong')
@@ -278,6 +296,15 @@ class ActionSafetyTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'nt', 'Windows shell return contract')
 class WindowsTrashTests(unittest.TestCase):
+    def test_recycle_warns_before_permanent_removal_and_excludes_connected_items(self):
+        def check(arg):
+            self.assertTrue(arg._obj.fFlags & 0x0040)
+            self.assertTrue(arg._obj.fFlags & 0x4000)
+            self.assertTrue(arg._obj.fFlags & 0x2000)
+            return 0
+        with patch.object(ctypes.windll.shell32, 'SHFileOperationW', side_effect=check):
+            server._trash_windows('synthetic-file.html')
+
     def test_successful_shell_return_is_accepted(self):
         with patch.object(ctypes.windll.shell32, 'SHFileOperationW', return_value=0) as shell:
             server._trash_windows('synthetic-path-not-created')
@@ -290,6 +317,15 @@ class WindowsTrashTests(unittest.TestCase):
 
 
 class MacTrashFailureTests(unittest.TestCase):
+    def test_supplies_exact_unicode_path_as_argument_to_finder_script(self):
+        target = '/tmp/synthetic/样片 "中文"& \n 新版.tmp'
+        with patch.object(server.subprocess, 'run', return_value=type('Result', (), {'returncode': 0})()) as run:
+            server._trash_macos(target)
+        args = run.call_args.args[0]
+        self.assertEqual(args[-1], target)
+        self.assertNotIn(target, args[2])
+        self.assertIn('item 1 of argv', args[2])
+
     def test_cancel_does_not_fall_back_to_move(self):
         result = type('Result', (), {'returncode': 1, 'stderr': 'User canceled. (-128)'})()
         with patch.object(server.subprocess, 'run', return_value=result), patch.object(server.shutil, 'move') as move:
