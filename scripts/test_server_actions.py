@@ -18,7 +18,9 @@ class ActionSafetyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        # Windows runners may expose TEMP via an 8.3 alias. Share the exact
+        # canonical spelling between the simulated HOME and the reviewed paths.
+        self.home = Path(self.temp.name).resolve()
         self.first, self.second = self.home/'first', self.home/'second'
         self.first.write_text('keep until authorized', encoding='utf-8')
         self.second.write_text('second fixture', encoding='utf-8')
@@ -28,7 +30,7 @@ class ActionSafetyTests(unittest.TestCase):
         patches = [patch.object(server, key) for key in
                    ('DATA', 'TPL', 'DATA_SOURCE', 'DATA_MTIME', 'DATA_DIGEST',
                     'RM_ALLOW', 'TRASH_ALLOW', 'OPEN_ALLOW')]
-        patches.extend([patch.object(server, 'HOME', str(self.home.resolve())),
+        patches.extend([patch.object(server, 'HOME', str(self.home)),
                         patch.object(server, 'TOKEN', 'test-only-token')])
         for item in patches:
             item.start()
@@ -65,6 +67,22 @@ class ActionSafetyTests(unittest.TestCase):
         self.assertEqual(result['done'],[str(self.first)])
         self.assertFalse(self.first.exists())
         self.assertTrue(self.second.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows short paths')
+    def test_short_alias_cannot_replace_an_authorized_long_path(self):
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(self.first), buf, len(buf))
+        self.assertTrue(0 < size < len(buf))
+        if os.path.normcase(buf.value) == os.path.normcase(self.first):
+            self.skipTest('no 8.3 aliases on this volume')
+        self.assertTrue(os.path.samefile(self.first, buf.value))
+        self.assertIn(str(self.first), server.RM_ALLOW)
+        for mode, operation in (('rm', 'hard_delete'), ('trash', 'move_to_trash')):
+            with self.subTest(mode=mode), patch.object(server, operation) as execute:
+                code, _ = self.action([buf.value], mode=mode)
+                self.assertEqual(code, 403)
+                execute.assert_not_called()
+                self.assertTrue(self.first.exists())
 
     def test_wrong_token_has_no_side_effect(self):
         code, _ = self.action([str(self.first)],token='wrong')
