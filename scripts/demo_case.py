@@ -101,7 +101,10 @@ def serve_case(dest):
     (dest/'demo-url.txt').write_text(url, encoding='utf-8')
     print('SIMULATED recycle outcomes (no OS Trash): ' + url, flush=True)
     try:
-        http.serve_forever()
+        # The fixture only renames a file inside one test directory.
+        # Do not expose a host volume's real free space in a simulation.
+        with patch('cleanup_receipt.shutil.disk_usage', return_value=(1024**3, 2**29, 2**29)):
+            http.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

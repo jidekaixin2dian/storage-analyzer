@@ -278,6 +278,15 @@ class ActionSafetyTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'nt', 'Windows shell return contract')
 class WindowsTrashTests(unittest.TestCase):
+    def test_recycle_warns_before_permanent_removal_and_excludes_connected_items(self):
+        def check(arg):
+            self.assertTrue(arg._obj.fFlags & 0x0040)
+            self.assertTrue(arg._obj.fFlags & 0x4000)
+            self.assertTrue(arg._obj.fFlags & 0x2000)
+            return 0
+        with patch.object(ctypes.windll.shell32, 'SHFileOperationW', side_effect=check):
+            server._trash_windows('synthetic-file.html')
+
     def test_successful_shell_return_is_accepted(self):
         with patch.object(ctypes.windll.shell32, 'SHFileOperationW', return_value=0) as shell:
             server._trash_windows('synthetic-path-not-created')
@@ -290,6 +299,15 @@ class WindowsTrashTests(unittest.TestCase):
 
 
 class MacTrashFailureTests(unittest.TestCase):
+    def test_supplies_exact_unicode_path_as_argument_to_finder_script(self):
+        target = '/tmp/synthetic/样片 "中文"& \n 新版.tmp'
+        with patch.object(server.subprocess, 'run', return_value=type('Result', (), {'returncode': 0})()) as run:
+            server._trash_macos(target)
+        args = run.call_args.args[0]
+        self.assertEqual(args[-1], target)
+        self.assertNotIn(target, args[2])
+        self.assertIn('item 1 of argv', args[2])
+
     def test_cancel_does_not_fall_back_to_move(self):
         result = type('Result', (), {'returncode': 1, 'stderr': 'User canceled. (-128)'})()
         with patch.object(server.subprocess, 'run', return_value=result), patch.object(server.shutil, 'move') as move:

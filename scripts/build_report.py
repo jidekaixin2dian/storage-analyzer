@@ -4,8 +4,11 @@
 Usage:
     build_report.py <analysis.json> [output.html]
 
-The analysis JSON is produced by Claude after interpreting scan.py output.
-Schema (all sections optional except system):
+Accepts analyze.py's analysis.json or a separate reviewed copy. Legacy Agent
+reports based on scan.py remain supported. Never add permissions to a saved
+scan. Preserve snapshot_id, scope, measurements, changes, timeline, reclaim,
+cleanup and workspaces when preparing a reviewed copy.
+Legacy and optional review fields (all sections optional except system):
 
 {
   "generated_at": "2026-05-28 12:00:00",

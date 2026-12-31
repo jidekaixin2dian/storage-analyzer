@@ -5,6 +5,8 @@ const vm = require('vm');
 const assert = require('assert');
 const template = fs.readFileSync(process.argv[2], 'utf8');
 const script = template.match(/<script>([\s\S]*?)<\/script>/)[1]
+  .replace('/*__TRACKING_JS__*/',()=>fs.readFileSync(require('path').join(
+    require('path').dirname(process.argv[2]), 'tracking.js'), 'utf8'))
   .replace('__REPORT_DATA__', JSON.stringify({system:{}, coverage:{denied_count:1,
     denied:[{path:'中文 & <path>',reason:'disappeared',error:'gone'}]}}))
   .replace('__DELETE_CONFIG__', '{"endpoint":"/action","token":"synthetic"}');
@@ -21,6 +23,47 @@ const context = vm.createContext({
 });
 vm.runInContext(script, context); // Also catches syntax and mount-time failures.
 const run = source => vm.runInContext(source, context);
+
+// Same offline code used by the static and server reports.
+assert.equal(context.bytes(null), '未知');
+assert.equal(context.bytes(0,true), '0 B');
+assert.equal(context.bytes(-1048576,true), '−1 MiB');
+assert.equal(context.bytes(2048,true), '+2 KiB');
+const specialPath='C:\\项目\\<unsafe>&\\缓存';
+const sampleDiff={changes:{growth:[{path:specialPath,kind:'new',before_bytes:0,size_bytes:512,
+  before_files:0,files:1,change_bytes:512,per_day_bytes:32}],growth_count:88}};
+const changeRows=context.directoryRows(sampleDiff,'growth','项目 缓存');
+for(const s of ['&lt;unsafe&gt;&amp;', '新出现', '+512 B', '日均 +32 B','共 88 项','复制路径']) assert(changeRows.includes(s));
+assert(!changeRows.includes('<unsafe>'));
+assert(context.directoryRows(sampleDiff,'growth','absent').includes('未找到匹配项'));
+const space={items:[{path:specialPath,decision:'keep',tool:'Codex',name:'会话',evidence:'<observed>',
+  next_step:'保留',size_bytes:42,change_bytes:null},{path:'folder',name:'缓存',decision:'review',size_bytes:22}]};
+const ai=context.aiRows(space,'keep','Codex');
+assert(ai.includes('建议保留') && ai.includes('无可比值') && ai.includes('&lt;observed&gt;'));
+assert(!ai.includes('复核候选') && !ai.includes('doDelete') && !ai.includes('del-btn'));
+const artifacts=context.artifactDetails({artifact_bytes:{images:2048,logs:256,temp:0}});
+for(const s of ['帧图或预览','2 KiB','日志','256 B','0 B']) assert(artifacts.includes(s));
+assert(context.directoryRows({changes:{},top5:[]}, 'top').includes('已读范围内'));
+assert(!context.directoryRows({changes:{},top5:[]}, 'top').includes('没有可列出的变化'));
+const estimate=context.renderEstimate({items:[{path:specialPath,reason:'共享',estimated_bytes:null}]});
+assert(estimate.includes('未知') && estimate.includes('共享') && !estimate.includes('del-btn'));
+const audit=context.renderAudit({receipts:[{mode:'trash',finished_at:'2026-04-01T06:30:00Z',
+  status:'partial',volumes:[{name:'X:',before_free_bytes:1024,after_free_bytes:512,free_delta_bytes:-512}],
+  results:[{path:specialPath,status:'completed',current:'present',estimated_bytes:1024}]}]});
+for(const s of ['部分完成','−512 B','当时预计 1 KiB','可能已重建']) assert(audit.includes(s));
+assert(!audit.includes('<unsafe>') && !audit.includes('del-btn'));
+assert(context.renderAudit({receipts:[{mode:'rm',finished_at:'2026-12-02T08:00:00Z',
+  status:'completed',previously_covered:true,volumes:[],results:[]}]}).includes('未重设基准'));
+const diagnostic=context.renderSystemChanges([{name:'页面文件',path:specialPath,
+  before_bytes:1024, size_bytes:3072, change_bytes:2048}]);
+assert(diagnostic.includes('页面文件')&&diagnostic.includes('+2 KiB')&&!diagnostic.includes('del-btn'));
+assert(!diagnostic.includes('<unsafe>'));
+assert(context.observedSpace({receipt:{volumes:[{name:'X:',free_delta_bytes:0}]}}).includes('变化 0 B'));
+assert(context.observedSpace({receipt:{volumes:[{name:'X:',free_delta_bytes:null}]}}).includes('变化 未知'));
+assert(context.observedSpace({receipt:{volumes:[{name:'X:',free_delta_bytes:1048576}]}}).includes('+1 MiB'));
+assert(!context.greenBatchActions([{trash_paths:['one']}]).includes('全部删除'));
+assert(context.greenBatchActions([{trash_paths:['one']},{trash_paths:['two']}]).includes('全部删除'));
+console.log('History: units, filtering, read-only AI decisions, review and escaping passed.');
 
 assert(context.renderCoverage().includes('扫描有遗漏'));
 const capacityReport=context.renderSystem({disk_total:'100 GB',disk_used:'70 GB',disk_free:'30 GB',os:'Windows synthetic'},{});

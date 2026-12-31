@@ -6,11 +6,14 @@ interactive report, and exposes POST /action to move green-tier paths to Trash
 or delete them outright. Stop with Ctrl+C.
 
 Usage:
-    server.py <analysis.json>
+    server.py <analysis.json> [--receipts <local-directory>]
+
+Authorized rm/trash requests include per-volume free-space observations in
+their responses. Only --receipts also saves a separate local JSON per batch.
 
 SAFETY MODEL — read before changing:
-- Allowlist: only paths listed in this report's green items `trash_paths` are
-  accepted. Every request path is realpath-resolved and must be in the allowlist
+- Allowlist: green trash_paths allow rm or trash, yellow trash_paths only trash.
+  Every request path is realpath-resolved and must be in the allowlist
   AND under $HOME. Anything else is rejected. This is the core guard — the
   endpoint cannot be used to delete arbitrary files.
 - One deliberate exception: mode "open" (non-destructive, reveals the folder in
@@ -20,15 +23,17 @@ SAFETY MODEL — read before changing:
   The rm/trash allowlists never gain those roots.
 - Bound to 127.0.0.1 only; every POST requires the session token; Host header
   must be 127.0.0.1 (blocks DNS-rebinding from a malicious page).
-- Two modes: "trash" (Finder -> Trash, reversible) and "rm" (immediate,
-  irreversible). The browser confirms each action before sending.
+- "trash" requests the OS Trash and "rm" permanently removes the target.
+  The browser confirms each action before sending.
 """
+import argparse
 import ctypes
 import hashlib
 import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -36,6 +41,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cleanup_receipt
 from report_html import render_report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,9 +54,11 @@ TPL = ""
 DATA_SOURCE = None
 DATA_MTIME = None
 DATA_DIGEST = ""
+RECEIPT_DIR = None
 RM_ALLOW = set()
 TRASH_ALLOW = set()
 OPEN_ALLOW = set()
+TARGET_STATES = {}
 ACTIVE_DELETIONS = set()
 DELETION_LOCK = threading.Lock()
 STALE_REPORT = "分析文件已更新或无法读取，请重新运行 server.py 打开报告。"
@@ -62,6 +70,70 @@ class OperationCancelled(OSError):
 
 def expand(p):
     return os.path.realpath(os.path.expanduser(p))
+
+
+def delete_target(path):
+    """Never silently replace a confirmed path with another HOME target."""
+    if not isinstance(path, str) or not path or '\0' in path:
+        return None
+    raw = os.path.expanduser(path)
+    if not os.path.isabs(raw):
+        return None
+    if os.name == 'nt':
+        drive, tail = os.path.splitdrive(raw)
+        if (len(drive) != 2 or drive[1] != ':' or not drive[0].isalpha()
+                or any(c in tail for c in '*?:')
+                or any(part.endswith((' ', '.')) for part in tail.replace('/', '\\').split('\\'))):
+            return None
+    elif '..' in raw.split(os.sep):
+        return None
+    resolved = expand(path)
+    if not resolved.startswith(HOME.rstrip(os.sep) + os.sep) or resolved == HOME:
+        return None
+    raw = os.path.normpath(raw)
+    if os.path.normcase(raw) == os.path.normcase(resolved):
+        return resolved
+    if os.name == 'nt' or raw.startswith(HOME.rstrip(os.sep) + os.sep):
+        return None
+    # macOS may spell HOME's own parent as /var or /private/var. Compare the
+    # components beneath HOME instead of rejecting these equivalent prefixes.
+    suffix = os.sep + os.path.relpath(resolved, HOME)
+    if not raw.endswith(suffix):
+        return None
+    if os.path.realpath(raw[:-len(suffix)] or os.sep) != HOME:
+        return None
+    return resolved
+
+
+def target_present(path):
+    """Permission and I/O failures are not evidence that a target is gone."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
+            or (stat.S_ISDIR(info.st_mode)
+                and info.st_dev != os.stat(os.path.dirname(path)).st_dev)):
+        raise PermissionError('路径是链接或挂载点，请重新核对。')
+    return True
+
+
+def target_state(path):
+    """Fingerprint the target entry at load, never enumerate its contents."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+
+
+def changed_target(path):
+    try:
+        current = target_state(path)
+    except OSError:
+        return True
+    # Missing targets are still reported individually as already_missing.
+    return current is not None and path in TARGET_STATES and TARGET_STATES[path] != current
 
 
 def local_urlopen(url, timeout=2):
@@ -83,9 +155,32 @@ def read_source(src):
     return source, mtime
 
 
+def reviewed_targets(data):
+    """Tracked reports constrain an explicit approval to its measured input.
+
+    Legacy tier reports have no inventory and retain their existing checks.
+    The estimates alone never add any path to an authorization list.
+    """
+    if 'measurements' not in data and 'scope' not in data:
+        return None
+    from inventory import BASIS, within
+    scope = data.get('scope') or {}
+    if scope.get('basis') != BASIS:
+        return {}
+    verified = {}
+    for row in (data.get('reclaim') or {}).get('items', []):
+        path = row.get('path')
+        digest = row.get('metadata_digest')
+        if (isinstance(path, str) and isinstance(digest, str) and len(digest) == 64
+                and any(within(path, root) for root in scope.get('roots', []))
+                and not any(paths_overlap(path, p) for p in scope.get('excluded', []))):
+            verified[os.path.normcase(path)] = digest
+    return verified
+
+
 def load(src):
     global DATA, TPL, DATA_SOURCE, DATA_MTIME, DATA_DIGEST
-    global RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW
+    global RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW, TARGET_STATES
     src = os.path.abspath(src)
     source, mtime = read_source(src)
     data = json.loads(source.decode("utf-8"))
@@ -96,14 +191,25 @@ def load(src):
     #   trash = 绿灯 + 橙灯 trash_paths（橙灯只准移废纸篓，不准直接删）
     #   open  = trash 全集 + 橙灯 path + 红灯 app_paths（仅"在文件管理器打开"，非破坏性）
     rm_allow, trash_allow, open_allow = set(), set(), set()
-    for it in data.get("green", []):
-        for p in (it.get("trash_paths") or []):
-            rp = expand(p)
-            rm_allow.add(rp); trash_allow.add(rp); open_allow.add(rp)
+    states = {}
+    reviewed = reviewed_targets(data)
+    for tier in ('green', 'yellow'):
+        for it in data.get(tier, []):
+            paths = it.get('trash_paths')
+            if not isinstance(paths, list):
+                continue
+            for p in paths:
+                rp = delete_target(p)
+                if rp and (reviewed is None or os.path.normcase(rp) in reviewed):
+                    try:
+                        states[rp] = target_state(rp)
+                    except OSError:
+                        continue
+                    trash_allow.add(rp)
+                    open_allow.add(rp)
+                    if tier == 'green':
+                        rm_allow.add(rp)
     for it in data.get("yellow", []):
-        for p in (it.get("trash_paths") or []):
-            rp = expand(p)
-            trash_allow.add(rp); open_allow.add(rp)
         if it.get("path"):
             rp = expand(it["path"])
             if os.path.exists(rp):
@@ -117,6 +223,7 @@ def load(src):
                 open_allow.add(rp)
     DATA, TPL = data, tpl
     RM_ALLOW, TRASH_ALLOW, OPEN_ALLOW = rm_allow, trash_allow, open_allow
+    TARGET_STATES = states
     DATA_SOURCE, DATA_MTIME, DATA_DIGEST = src, mtime, hashlib.sha256(source).hexdigest()
 
 
@@ -128,14 +235,28 @@ def source_matches():
     return mtime == DATA_MTIME and hashlib.sha256(source).hexdigest() == DATA_DIGEST
 
 
-def reusable_report(url):
+def receipt_policy():
+    # Avoid sending a private directory path in heartbeat responses.
+    directory_id = (hashlib.sha256(os.fsencode(os.path.normcase(RECEIPT_DIR))).hexdigest()
+                    if RECEIPT_DIR else None)
+    return {'version': cleanup_receipt.VERSION, 'directory': directory_id}
+
+
+def reusable_report(url, *, require_same_policy=False):
     with local_urlopen(url + "heartbeat", timeout=2) as resp:
         info = json.load(resp)
-    return (info.get("ok") and info.get("mtime_ns") == DATA_MTIME
-            and info.get("digest") == DATA_DIGEST and source_matches())
+    if not (info.get("ok") and info.get("mtime_ns") == DATA_MTIME
+            and info.get("digest") == DATA_DIGEST and source_matches()):
+        return False
+    if info.get("receipt_policy") == receipt_policy():
+        return True
+    if require_same_policy:
+        sys.exit('同一份分析已有不同回执设置或旧版服务。请先停止旧服务，再重新打开。')
+    return False
 
 
 def paths_overlap(path, other):
+    path, other = os.path.normcase(path), os.path.normcase(other)
     return (path == other or path.startswith(other.rstrip(os.sep) + os.sep)
             or other.startswith(path.rstrip(os.sep) + os.sep))
 
@@ -152,8 +273,13 @@ def move_to_trash(path):
 def _trash_macos(path):
     # osascript Finder delete -> macOS Trash, recoverable. First run may prompt
     # for Finder automation permission. Never bypass cancellation with a move.
-    script = 'tell application "Finder" to delete (POSIX file %s as alias)' % json.dumps(path)
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    # JSON escapes for non-ASCII names are not AppleScript string escapes.
+    # Pass a literal path argument rather than interpolating it into code.
+    script = ('on run argv\n'
+              '  set targetItem to (POSIX file (item 1 of argv)) as alias\n'
+              '  tell application "Finder" to delete targetItem\n'
+              'end run')
+    r = subprocess.run(["osascript", "-e", script, path], capture_output=True, text=True)
     if r.returncode != 0:
         if '-128' in r.stderr:
             raise OperationCancelled('废纸篓操作已取消，请检查原路径')
@@ -161,9 +287,8 @@ def _trash_macos(path):
 
 
 def _trash_windows(path):
-    # Send to Recycle Bin via SHFileOperationW with FOF_ALLOWUNDO (stdlib ctypes).
-    # Verified on a real Windows 11 machine: both single files and whole
-    # directories land in the Recycle Bin and stay restorable.
+    # Keep the OS warning when recycling isn't possible. Only pass the
+    # approved item, not any connected files (e.g. a saved HTML assets dir).
     import ctypes
     from ctypes import wintypes
 
@@ -183,10 +308,13 @@ def _trash_windows(path):
     FOF_ALLOWUNDO = 0x0040
     FOF_NOCONFIRMATION = 0x0010
     FOF_SILENT = 0x0004
+    FOF_NO_CONNECTED_ELEMENTS = 0x2000
+    FOF_WANTNUKEWARNING = 0x4000
     op = SHFILEOPSTRUCTW()
     op.wFunc = FO_DELETE
     op.pFrom = os.path.abspath(path) + "\x00\x00"  # double-null terminated list
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+                 | FOF_NO_CONNECTED_ELEMENTS | FOF_WANTNUKEWARNING)
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if op.fAnyOperationsAborted:
         raise OperationCancelled("回收站操作已取消或未完成，请检查原路径后重试")
@@ -383,32 +511,71 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(b)
 
+    def _local_host(self):
+        # The served page contains the session token. Guard it as well as POST.
+        hosts = self.headers.get_all('Host', [])
+        if len(hosts) == 1 and hosts[0].lower() in {
+                '127.0.0.1', 'localhost', '127.0.0.1:%d' % self.server.server_port,
+                'localhost:%d' % self.server.server_port}:
+            return True
+        self._send(403, json.dumps({"ok": False, "error": "host 不被允许"}))
+        return False
+
     def do_GET(self):
+        if not self._local_host():
+            return
         if self.path == "/heartbeat":
             fresh = source_matches()
             self._send(200 if fresh else 409,
                        json.dumps({"ok": fresh, "mtime": DATA_MTIME // 10**9,
-                                   "mtime_ns": DATA_MTIME, "digest": DATA_DIGEST}))
+                                   "mtime_ns": DATA_MTIME, "digest": DATA_DIGEST,
+                                   "receipt_policy": receipt_policy()}))
         elif self.path in ("/", "/index.html"):
             if not source_matches():
                 self._send(409, STALE_REPORT, "text/plain; charset=utf-8")
                 return
-            html = render_report(TPL, DATA, {"token": TOKEN, "endpoint": "/action"})
+            html = render_report(TPL, self._remaining_data(), {"token": TOKEN, "endpoint": "/action"})
             self._send(200, html, "text/html; charset=utf-8")
         else:
             self._send(404, "not found", "text/plain")
+
+    def _remaining_data(self):
+        # Refreshing a tab does not authorize another action on regenerated files.
+        with DELETION_LOCK:
+            handled = set(getattr(self.server, 'handled_paths', ()))
+            latest = getattr(self.server, 'last_action', None)
+        data = dict(DATA)
+        if latest is not None:
+            data['session_action'] = latest
+        for tier, allowed in (('green', RM_ALLOW), ('yellow', TRASH_ALLOW)):
+            if tier not in DATA:
+                continue
+            rows = []
+            for item in DATA[tier]:
+                row = dict(item)
+                paths = item.get('trash_paths')
+                if paths:
+                    remaining = []
+                    for p in paths if isinstance(paths, list) else ():
+                        rp = delete_target(p)
+                        if rp in allowed and os.path.normcase(rp) not in handled:
+                            remaining.append(p)
+                    row['trash_paths'] = remaining
+                    if not isinstance(paths, list) or len(remaining) != len(paths):
+                        row['action_note'] = '已处理或未通过路径核对的目标不再提供操作。体量仍是扫描时读数。'
+                rows.append(row)
+            data[tier] = rows
+        return data
 
     def do_POST(self):
         if self.path != "/action":
             self._send(404, json.dumps({"ok": False, "error": "not found"}))
             return
-        # DNS-rebinding guard: only accept local Host
-        host = (self.headers.get("Host") or "").split(":")[0]
-        if host not in ("127.0.0.1", "localhost"):
-            self._send(403, json.dumps({"ok": False, "error": "host 不被允许"}))
+        if not self._local_host():
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -429,20 +596,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, json.dumps({"ok": False, "error": "token 校验失败"}))
             return
         mode = req.get("mode")
-        allow = {"rm": RM_ALLOW, "trash": TRASH_ALLOW, "open": OPEN_ALLOW}.get(mode)
-        if allow is None:
+        if mode not in ('rm', 'trash', 'open'):
             self._send(400, json.dumps({"ok": False, "error": "未知操作"}))
             return
+        allow = {"rm": RM_ALLOW, "trash": TRASH_ALLOW, "open": OPEN_ALLOW}[mode]
         paths = req.get("paths")
-        if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
+        if not isinstance(paths, list) or not paths or any(
+                not isinstance(p, str) or not p or '\0' in p for p in paths):
             self._send(400, json.dumps({"ok": False, "error": "paths 必须是非空路径数组"}))
             return
         # Validate the ENTIRE batch before changing anything. An invalid second
         # path must not leave the first path deleted behind a 403 response.
         checked = []
         for p in paths:
-            rp = expand(p)
-            if rp not in allow:
+            rp = expand(p) if mode == 'open' else delete_target(p)
+            if not rp or rp not in allow:
                 self._send(403, json.dumps({"ok": False, "error": "路径不在白名单：%s" % p}))
                 return
             # 二级护栏：rm/trash 只允许用户目录；"打开"（非破坏性）额外放行应用本体所在目录
@@ -461,9 +629,14 @@ class Handler(BaseHTTPRequestHandler):
             if not any(rp == base or rp.startswith(base.rstrip(os.sep) + os.sep) for base in roots):
                 self._send(403, json.dumps({"ok": False, "error": "路径越界：%s" % p}))
                 return
-            if mode != "open" and rp == HOME:
-                self._send(403, json.dumps({"ok": False, "error": "禁止删除用户目录根路径"}))
-                return
+            if mode != "open":
+                if rp == HOME:
+                    self._send(403, json.dumps({"ok": False, "error": "禁止删除用户目录根路径"}))
+                    return
+                for protected in (os.path.realpath(DATA_SOURCE), RECEIPT_DIR):
+                    if protected and (protected == rp or protected.startswith(rp + os.sep)):
+                        self._send(403, json.dumps({"ok": False, "error": "目标包含本次分析文件或回执目录，不能清理。"}))
+                        return
             checked.append((p, rp))
         # One parent plus its descendant is not two independent operations.
         if mode != 'open':
@@ -475,21 +648,64 @@ class Handler(BaseHTTPRequestHandler):
             self._send(409, json.dumps({"ok": False, "error": STALE_REPORT}))
             return
         if mode == "open":
-            self._apply_actions(checked, mode)
+            code, payload = self._apply_actions(checked, mode)
+            self._send(code, json.dumps(payload))
             return
         # Different cards may run concurrently, but an overlapping destructive
         # request must stop before starting any path in its batch.
         targets = {os.path.normcase(rp) for _, rp in checked}
+        if any(changed_target(rp) for _, rp in checked):
+            self._send(409, json.dumps({"ok": False, "error": "目标已变化或无法核对，请重新分析后再操作。"}))
+            return
         with DELETION_LOCK:
+            if not hasattr(self.server, 'handled_paths'):
+                self.server.handled_paths = set()
+            handled = not targets.isdisjoint(self.server.handled_paths)
             conflict = any(paths_overlap(path, active)
                            for path in targets for active in ACTIVE_DELETIONS)
-            if not conflict:
+            if not conflict and not handled:
                 ACTIVE_DELETIONS.update(targets)
+        if handled:
+            self._send(409, json.dumps({"ok": False, "error": "这个目标已经处理过。请重新扫描后再判断新文件。"}))
+            return
         if conflict:
             self._send(409, json.dumps({"ok": False, "error": "有重叠目标正在处理，请先查看当前操作结果。"}))
             return
         try:
-            self._apply_actions(checked, mode)
+            reviewed = reviewed_targets(DATA)
+            if reviewed is not None:
+                from reclaim import matches_snapshot
+                if any(not matches_snapshot(rp, reviewed.get(os.path.normcase(rp)))
+                       for _, rp in checked):
+                    self._send(409, json.dumps({"ok": False, "error":
+                        "目标或目录内的文件已变化，无法与估算时的记录核对。请重新扫描。"}))
+                    return
+                if not source_matches():
+                    self._send(409, json.dumps({"ok": False, "error": STALE_REPORT}))
+                    return
+            try:
+                measurement = cleanup_receipt.Measurement(checked, HOME)
+            except Exception:
+                measurement = None
+            code, payload = self._apply_actions(checked, mode)
+            with DELETION_LOCK:
+                completed = set(payload['done'])
+                self.server.handled_paths.update(os.path.normcase(rp) for p, rp in checked if p in completed)
+            try:
+                if measurement is None:
+                    raise RuntimeError('measurement unavailable')
+                payload['receipt'] = measurement.receipt(DATA.get('snapshot_id'), mode, payload)
+                if RECEIPT_DIR:
+                    payload['receipt_file'] = cleanup_receipt.save(RECEIPT_DIR, payload['receipt'])
+            except Exception:
+                # The action already ran. Keep its actual result even when
+                # storage is full or receipt persistence is unavailable.
+                payload['receipt_error'] = '回执未能完整记录，请核对逐项结果，不要重复执行。'
+            # A refresh must not present a pre-action estimate as still
+            # available. Retain only the latest batch readings in this process.
+            with DELETION_LOCK:
+                self.server.last_action = {'volumes': payload.get('receipt', {}).get('volumes', [])}
+            self._send(code, json.dumps(payload))
         finally:
             with DELETION_LOCK:
                 ACTIVE_DELETIONS.difference_update(targets)
@@ -507,14 +723,18 @@ class Handler(BaseHTTPRequestHandler):
                     if open_state not in ('foreground', 'background', 'opened'):
                         open_state = 'opened'  # 只允许这三个值进 JSON，避免脏返回污染响应
                     outcome = 'submitted'
-                elif not os.path.exists(rp):
-                    outcome = 'already_missing'
-                elif mode == "trash":
-                    move_to_trash(rp)
                 else:
-                    hard_delete(rp)
-                if mode != 'open' and os.path.lexists(rp):
-                    raise OSError('操作返回后目标仍存在，请检查实际内容；目录可能已部分处理')
+                    if delete_target(p) != rp or changed_target(rp):
+                        raise PermissionError('目标路径已变化，请重新核对。')
+                    if not target_present(rp):
+                        outcome = 'already_missing'
+                    else:
+                        if mode == 'trash':
+                            move_to_trash(rp)
+                        else:
+                            hard_delete(rp)
+                        if target_present(rp):
+                            raise OSError('操作返回后目标仍存在，请检查实际内容；目录可能已部分处理')
                 done.append(p)
                 entry = {'path': p, 'status': outcome}
                 if mode == 'open':
@@ -524,37 +744,51 @@ class Handler(BaseHTTPRequestHandler):
                 status = 'cancelled' if isinstance(e, OperationCancelled) else 'failed'
                 results.append({'path': p, 'status': status, 'error': str(e)})
                 results.extend({'path': pending, 'status': 'not_attempted'} for pending, _ in checked[index+1:])
-                self._send(500, json.dumps({"ok": False, "status": 'partial' if done else status,
-                                           "error": str(e), "done": done, "failed": p, "results": results}))
-                return
+                return 500, {"ok": False, "status": 'partial' if done else status,
+                             "error": str(e), "done": done, "failed": p, "results": results}
         payload = {"ok": True, "done": done,
                    "status": 'submitted' if mode == 'open' else 'completed',
                    "results": results}
         if mode == 'open':
             # 只有确认抢到前台才算"已弹出"；否则前端提示用户看任务栏
             payload['focused'] = all(r.get('open_state') == 'foreground' for r in results)
-        self._send(200, json.dumps(payload))
+        return 200, payload
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-    load(sys.argv[1])
+    global RECEIPT_DIR
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('analysis', help='local analysis JSON')
+    parser.add_argument('--receipts', metavar='DIR',
+                        help='save each authorized rm/trash batch as a new local JSON in DIR')
+    args = parser.parse_args()
+    load(args.analysis)
+    RECEIPT_DIR = None
+    if args.receipts is not None:
+        from inventory import local_path
+        try:
+            RECEIPT_DIR = expand(local_path(args.receipts, allow_missing=True))
+        except (OSError, ValueError) as exc:
+            parser.error('请指定独立的本地回执目录：%s' % exc)
+        try:
+            os.makedirs(RECEIPT_DIR, mode=0o700, exist_ok=True)
+        except OSError:
+            print('无法创建回执目录，操作结果仍会返回页面。', file=sys.stderr, flush=True)
     # 单实例：同一份分析 JSON 已有存活实例时直接复用，避免多标签页指向死端口
-    url_file = os.path.splitext(os.path.abspath(sys.argv[1]))[0] + ".server-url.txt"
+    url_file = os.path.splitext(DATA_SOURCE)[0] + ".server-url.txt"
     if os.path.exists(url_file):
         try:
             with open(url_file, encoding="utf-8") as f:
                 prev = f.read().strip()
-            if reusable_report(prev):
-                print("已有实例在服务同一份分析：" + prev + "（复用，不再新起）", flush=True)
-                webbrowser.open(prev)
-                return
+            reuse = reusable_report(prev, require_same_policy=True)
         except Exception:
-            pass  # 旧地址已死或文件过期 -> 正常起新实例
+            reuse = False  # 旧地址已死或文件过期 -> 正常起新实例
+        if reuse:
+            print("已有实例在服务同一份分析：" + prev + "（复用，不再新起）", flush=True)
+            webbrowser.open(prev)
+            return
     if not source_matches():
-        load(sys.argv[1])
+        load(args.analysis)
         if not source_matches():
             sys.exit(STALE_REPORT)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -568,13 +802,12 @@ def main():
     # Deterministic URL handoff for detached launches (agent contexts): the
     # report URL lands next to the analysis JSON regardless of stdout buffering.
     try:
-        with open(os.path.splitext(os.path.abspath(sys.argv[1]))[0] + ".server-url.txt",
-                  "w", encoding="utf-8") as f:
+        with open(url_file, "w", encoding="utf-8") as f:
             f.write(url + "\n")
     except OSError:
         pass
     # 线程内未捕获异常落盘（ThreadingHTTPServer 默认只打到 stderr，agent 后台拉起时看不到）
-    crash_log = os.path.splitext(os.path.abspath(sys.argv[1]))[0] + ".server-crash.log"
+    crash_log = os.path.splitext(DATA_SOURCE)[0] + ".server-crash.log"
     def _thread_hook(a):
         try:
             with open(crash_log, "a", encoding="utf-8") as f:
@@ -587,6 +820,8 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止服务。")
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":
