@@ -35,7 +35,7 @@ python scripts/demo_history.py work/history-demo
 把包含 `SKILL.md`、`scripts/`、`assets/`、`references/` 的整个仓库放进 Agent 的技能目录。例如 Codex 的 `~/.agents/skills/storage-analyzer`、Claude Code 的 `~/.claude/skills/storage-analyzer` 或 DSH 的 `<DSH_HOME>/skills/storage-analyzer`。只用命令行时，直接在仓库根目录运行。
 
 - 离线 ZIP 解压到新目录，保留原来的副本和本地修改。确认 `scripts/analyze.py` 存在，运行上面的演示即可验收。ZIP 无 Git 历史。
-- Git 安装可用 `git clone https://github.com/jidekaixin2dian/storage-analyzer.git`。该命令取得远端默认分支，本地候选改动需使用对应交付包或补丁。更新前先停掉报告服务，用 `git status --short` 核对本地改动。跟踪上游的干净分支可用 `git pull --ff-only --tags`，再用 `git describe --tags --always` 确认版本。
+- Git 安装可用 `git clone https://github.com/jidekaixin2dian/storage-analyzer.git`。默认检出主分支。需要固定版本时，可从 [Releases](https://github.com/jidekaixin2dian/storage-analyzer/releases) 下载对应版本的源码 ZIP。更新前先停掉报告服务，用 `git status --short` 核对本地改动。跟踪上游的干净分支可用 `git pull --ff-only --tags`，再用 `git describe --tags --always` 确认版本。
 - Windows 使用 `py -3` 或 `python`。macOS 使用 `python3`。Node 只用于报告回归测试。无需安装 Python 包。
 
 ## 命令行速用
